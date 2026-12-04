@@ -1,7 +1,5 @@
 # Sonoro
 
-Wuthering Waves 3.8 launcher for Android.
-
 ## Connect Server
 
 Choose `Connect Server`, enter a server IP or proxy link, and tap `Start`.
