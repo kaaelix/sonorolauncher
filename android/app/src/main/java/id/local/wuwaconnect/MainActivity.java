@@ -181,6 +181,9 @@ public class MainActivity extends Activity {
     private String localBuiltVer = "";
     private String rustCacheSizeText = "—";
     private boolean compilerReady = false;
+    private boolean localMetaProbed = false;
+    private volatile boolean logDirtyWhileBg = false;
+    private long lastBgUpdateCheckMs = 0L;
     private final Handler logUiHandler = new Handler(Looper.getMainLooper());
     private boolean logFlushQueued = false;
     private TextView liveHomeLogTv;
@@ -247,8 +250,8 @@ public class MainActivity extends Activity {
     private final int[] prevStepStates = {0, 0, 0, 0};
     private final StringBuilder logBuf = new StringBuilder();
 
-    private String appVerName = "0.1.10";
-    private long appVerCode = 11;
+    private String appVerName = "0.1.11";
+    private long appVerCode = 12;
     private boolean updateAvailable = false;
     private boolean updateChecking = false;
     private String remoteVerName = "";
@@ -375,6 +378,13 @@ public class MainActivity extends Activity {
         super.onResume();
         appForeground = true;
         reconcileVpnStateOnResume();
+        if (currentTab == 0) {
+            syncHeroPulse();
+        }
+        if (logDirtyWhileBg) {
+            logDirtyWhileBg = false;
+            syncLiveLogViews();
+        }
     }
 
     private void reconcileVpnStateOnResume() {
@@ -395,9 +405,18 @@ public class MainActivity extends Activity {
             final int useMethod = method;
             new Thread(() -> {
                 SonoroBuildService.stop(MainActivity.this);
-                PrivilegedHelper.stopCore(MainActivity.this, useMethod == 0);
-                LocalServerManager.stopLocalServer(useMethod);
-                execPriv(useMethod, "settings put global http_proxy ':0'");
+                if (PrivilegedHelper.wasCoreStarted()) {
+                    PrivilegedHelper.stopCore(MainActivity.this, useMethod == 0);
+                }
+                if (LocalServerManager.wasLocalServerStarted()) {
+                    LocalServerManager.stopLocalServer(useMethod);
+                }
+                if (useMethod == 0 || PrivilegedHelper.isShellServiceBound()) {
+                    execPriv(useMethod, "settings put global http_proxy ':0'");
+                }
+                if (useMethod == 1) {
+                    PrivilegedHelper.releaseIdleShellService();
+                }
             }, "sonoro-vpn-reconcile").start();
             updateHomeStatusUi(true);
         }
@@ -413,7 +432,42 @@ public class MainActivity extends Activity {
     protected void onStop() {
         super.onStop();
         appForeground = false;
-        new Thread(() -> SonoroUpdateJobService.checkAndNotify(getApplicationContext(), true), "sonoro-bg-chk").start();
+        if (heroPulseAnim != null) {
+            heroPulseAnim.cancel();
+            heroPulseAnim = null;
+        }
+        if (updatePulseAnim != null) {
+            updatePulseAnim.cancel();
+            updatePulseAnim = null;
+        }
+        if (bar != null) bar.releaseGpuResources();
+        if (topVeil != null) topVeil.releaseGpuResources();
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastBgUpdateCheckMs >= 30 * 60 * 1000L) {
+            lastBgUpdateCheckMs = now;
+            new Thread(() -> SonoroUpdateJobService.checkAndNotify(getApplicationContext(), true), "sonoro-bg-chk").start();
+        }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            if (heroPulseAnim != null) {
+                heroPulseAnim.cancel();
+                heroPulseAnim = null;
+            }
+            if (updatePulseAnim != null) {
+                updatePulseAnim.cancel();
+                updatePulseAnim = null;
+            }
+            if (bar != null) bar.releaseGpuResources();
+            if (topVeil != null) topVeil.releaseGpuResources();
+            if (logBuf.length() > 16_384) {
+                logBuf.delete(0, logBuf.length() - 12_288);
+                logDirtyWhileBg = true;
+            }
+        }
     }
 
     @Override
@@ -434,25 +488,42 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         boolean closing = isFinishing();
         int useMethod = method;
+        if (heroPulseAnim != null) {
+            heroPulseAnim.cancel();
+            heroPulseAnim = null;
+        }
+        if (updatePulseAnim != null) {
+            updatePulseAnim.cancel();
+            updatePulseAnim = null;
+        }
         LocalServerManager.stopRuntimeLogTailer();
         if (closing) {
-            Thread killer = new Thread(() -> {
-                LocalServerManager.requestCancel(useMethod);
-                PrivilegedHelper.stopCore(getApplicationContext(), useMethod == 0);
-                LocalServerManager.stopLocalServer(useMethod);
-            }, "sonoro-destroy-clean");
-            killer.start();
+            final boolean needCore = PrivilegedHelper.wasCoreStarted();
+            final boolean needLocal = busy || LocalServerManager.wasLocalServerStarted() || serverMode == 1;
             if (SonoroVpnService.isVpnActive()) {
                 try {
                     startService(new Intent(this, SonoroVpnService.class).setAction(SonoroVpnService.ACTION_STOP));
                 } catch (Throwable ignored) {
                 }
             }
-            SonoroBuildService.stop(this);
             try {
-                killer.join(1200);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
+                RustCore.stopSocksSniRelay();
+            } catch (Throwable ignored) {
+            }
+            SonoroBuildService.stop(this);
+            if (needCore || needLocal || (useMethod == 1 && PrivilegedHelper.isShellServiceBound())) {
+                Thread killer = new Thread(() -> {
+                    if (needLocal) LocalServerManager.requestCancel(useMethod);
+                    if (needCore) PrivilegedHelper.stopCore(getApplicationContext(), useMethod == 0);
+                    if (needLocal) LocalServerManager.stopLocalServer(useMethod);
+                    if (useMethod == 1) PrivilegedHelper.releaseIdleShellService();
+                }, "sonoro-destroy-clean");
+                killer.start();
+                try {
+                    killer.join(1200);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
         super.onDestroy();
@@ -468,37 +539,44 @@ public class MainActivity extends Activity {
             }
             final int uid = PrivilegedHelper.getAppUid(this, PKG);
             final boolean vpnOn = SonoroVpnService.isVpnActive();
-            final String tcReady = LocalServerManager.checkToolchainReady(method);
+            final boolean isLocalMode = (serverMode == 1);
+            final String tcReady = isLocalMode ? LocalServerManager.checkToolchainReady(method) : null;
             if (LocalServerManager.hasStorageAccess()) {
                 LocalServerManager.ensureDirs(this);
             }
             final boolean connsRestored = syncSavedConnsExternalOnBg();
-            final String[] bestIp = LocalServerManager.detectBestCoopIp();
-            final String[] vers = LocalServerManager.probeServerVersions(method);
-            final String rustSz = LocalServerManager.measureRustCacheSize(this, method);
+            final String[] bestIp = isLocalMode ? LocalServerManager.detectBestCoopIp() : null;
+            final String[] vers = isLocalMode ? LocalServerManager.probeServerVersions(method) : null;
+            final String rustSz = isLocalMode ? LocalServerManager.measureRustCacheSize(this, method) : null;
             final JSONObject appUpd = LocalServerManager.checkAppUpdate();
             if (method == 1) {
                 String sh = PrivilegedHelper.checkShizuku(false);
                 boolean shOk = sh.startsWith("OK:");
-                if (!vpnOn && shOk) {
+                if (!vpnOn && shOk && isLocalMode) {
                     if (!busy) LocalServerManager.cleanupOrphanedBuildIfPresent(1);
                     PrivilegedHelper.stopCore(this, false);
                     LocalServerManager.stopLocalServer(1);
+                }
+                if (!isLocalMode && !vpnOn) {
+                    PrivilegedHelper.releaseIdleShellService();
                 }
                 final boolean activeOnOpen = vpnOn;
                 final String stText = stripPrefix(sh);
                 runOnUiThread(() -> {
                     if (uid > 0) appUidText = String.valueOf(uid);
-                    rustCacheSizeText = rustSz;
-                    localAdvIp = bestIp[0];
-                    localIpKind = bestIp[1];
-                    if (prefs != null) prefs.edit().putString(KEY_LOCAL_ADV_IP, localAdvIp).apply();
-                    githubServerVer = vers[0].isEmpty() ? (vers[2].isEmpty() ? "Offline" : vers[2]) : vers[0];
-                    githubAssetsVer = vers[1];
-                    localBuiltVer = vers[3];
+                    if (isLocalMode) {
+                        rustCacheSizeText = rustSz;
+                        localAdvIp = bestIp[0];
+                        localIpKind = bestIp[1];
+                        if (prefs != null) prefs.edit().putString(KEY_LOCAL_ADV_IP, localAdvIp).apply();
+                        githubServerVer = vers[0].isEmpty() ? (vers[2].isEmpty() ? "Offline" : vers[2]) : vers[0];
+                        githubAssetsVer = vers[1];
+                        localBuiltVer = vers[3];
+                        compilerReady = tcReady != null;
+                        localMetaProbed = true;
+                        refreshLocalSummaryText();
+                    }
                     applyAppUpdateJson(appUpd);
-                    compilerReady = tcReady != null;
-                    refreshLocalSummaryText();
                     if (method == 1) {
                         methodState = shOk ? 2 : 3;
                         methodStatus = stText;
@@ -514,23 +592,26 @@ public class MainActivity extends Activity {
                     if (!onboarded || connsRestored || currentTab == 0 || currentTab == 1 || currentTab == 2 || currentTab == 3) refreshCurrentTab();
                 });
             } else {
-                if (!vpnOn) {
+                if (!vpnOn && isLocalMode) {
                     if (!busy) LocalServerManager.cleanupOrphanedBuildIfPresent(0);
                     PrivilegedHelper.stopCore(this, true);
                     LocalServerManager.stopLocalServer(0);
                 }
                 runOnUiThread(() -> {
                     if (uid > 0) appUidText = String.valueOf(uid);
-                    rustCacheSizeText = rustSz;
-                    localAdvIp = bestIp[0];
-                    localIpKind = bestIp[1];
-                    if (prefs != null) prefs.edit().putString(KEY_LOCAL_ADV_IP, localAdvIp).apply();
-                    githubServerVer = vers[0].isEmpty() ? (vers[2].isEmpty() ? "Offline" : vers[2]) : vers[0];
-                    githubAssetsVer = vers[1];
-                    localBuiltVer = vers[3];
+                    if (isLocalMode) {
+                        rustCacheSizeText = rustSz;
+                        localAdvIp = bestIp[0];
+                        localIpKind = bestIp[1];
+                        if (prefs != null) prefs.edit().putString(KEY_LOCAL_ADV_IP, localAdvIp).apply();
+                        githubServerVer = vers[0].isEmpty() ? (vers[2].isEmpty() ? "Offline" : vers[2]) : vers[0];
+                        githubAssetsVer = vers[1];
+                        localBuiltVer = vers[3];
+                        compilerReady = tcReady != null;
+                        localMetaProbed = true;
+                        refreshLocalSummaryText();
+                    }
                     applyAppUpdateJson(appUpd);
-                    compilerReady = tcReady != null;
-                    refreshLocalSummaryText();
                     if (vpnOn && statusState == 0) {
                         statusState = 2;
                         statusText = tr("active");
@@ -542,6 +623,32 @@ public class MainActivity extends Activity {
                     if (!onboarded || connsRestored || (currentTab == 0 && (uid > 0 || vpnOn || serverMode == 1)) || currentTab == 1 || currentTab == 3) refreshCurrentTab();
                 });
             }
+        });
+    }
+
+    private void probeLocalServerMetadataAsync() {
+        if (localMetaProbed) return;
+        final int useMethod = method;
+        bgExec.execute(() -> {
+            final String tcReady = LocalServerManager.checkToolchainReady(useMethod);
+            final String[] bestIp = LocalServerManager.detectBestCoopIp();
+            final String[] vers = LocalServerManager.probeServerVersions(useMethod);
+            final String rustSz = LocalServerManager.measureRustCacheSize(this, useMethod);
+            runOnUiThread(() -> {
+                rustCacheSizeText = rustSz;
+                localAdvIp = bestIp[0];
+                localIpKind = bestIp[1];
+                if (prefs != null) prefs.edit().putString(KEY_LOCAL_ADV_IP, localAdvIp).apply();
+                githubServerVer = vers[0].isEmpty() ? (vers[2].isEmpty() ? "Offline" : vers[2]) : vers[0];
+                githubAssetsVer = vers[1];
+                localBuiltVer = vers[3];
+                compilerReady = tcReady != null;
+                localMetaProbed = true;
+                refreshLocalSummaryText();
+                if (serverMode == 1 && (currentTab == 0 || currentTab == 2)) {
+                    refreshCurrentTab();
+                }
+            });
         });
     }
 
@@ -1417,7 +1524,12 @@ public class MainActivity extends Activity {
         serverMode = newMode;
         prefs.edit().putInt(KEY_SERVER_MODE, newMode).apply();
         for (int i = 0; i < 4; i++) stepStates[i] = 0;
-        if (newMode == 1) refreshLocalSummaryText();
+        if (newMode == 1) {
+            refreshLocalSummaryText();
+            if (!localMetaProbed) {
+                probeLocalServerMetadataAsync();
+            }
+        }
 
         if (bar != null) {
             bar.morphTab(1, tr(newMode == 1 ? "tab_db" : "tab_conn"),
@@ -2685,8 +2797,12 @@ public class MainActivity extends Activity {
         }
         logUiHandler.post(() -> {
             logBuf.append(clean).append('\n');
-            if (logBuf.length() > 96_000) {
-                logBuf.delete(0, logBuf.length() - 72_000);
+            if (logBuf.length() > 32_768) {
+                logBuf.delete(0, logBuf.length() - 24_576);
+            }
+            if (!appForeground) {
+                logDirtyWhileBg = true;
+                return;
             }
             if (!logFlushQueued) {
                 logFlushQueued = true;
@@ -3136,10 +3252,12 @@ public class MainActivity extends Activity {
     }
 
     private void stopFlow() {
+        final boolean wasBusy = busy;
         flowCancelRequested = true;
         final Thread running = activeFlowThread;
         final int useMethod = method;
-        appendLog("$ sonoro stop && pkill -9 sing-box sonoro-*");
+        final int curMode = serverMode;
+        appendLog("$ sonoro stop");
         if (running != null) {
             try {
                 running.interrupt();
@@ -3154,15 +3272,33 @@ public class MainActivity extends Activity {
 
         new Thread(() -> {
             SonoroBuildService.stop(MainActivity.this);
-            LocalServerManager.requestCancel(useMethod);
+            final boolean needLocal = wasBusy || LocalServerManager.wasLocalServerStarted() || curMode == 1;
+            final boolean needCore = PrivilegedHelper.wasCoreStarted();
+            if (needLocal) {
+                LocalServerManager.requestCancel(useMethod);
+            }
             try {
                 startService(new Intent(this, SonoroVpnService.class).setAction(SonoroVpnService.ACTION_STOP));
             } catch (Throwable ignored) {
             }
+            try {
+                RustCore.stopSocksSniRelay();
+            } catch (Throwable ignored) {
+            }
             boolean useRoot = (useMethod == 0);
-            String coreRes = PrivilegedHelper.stopCore(this, useRoot);
-            LocalServerManager.stopLocalServer(useMethod);
-            execPriv(useMethod, "settings put global http_proxy ':0'");
+            String coreRes = "OK:Tunnel stopped";
+            if (needCore) {
+                coreRes = PrivilegedHelper.stopCore(this, useRoot);
+            }
+            if (needLocal) {
+                LocalServerManager.stopLocalServer(useMethod);
+            }
+            if (useRoot || PrivilegedHelper.isShellServiceBound()) {
+                execPriv(useMethod, "settings put global http_proxy ':0'");
+            }
+            if (!useRoot) {
+                PrivilegedHelper.releaseIdleShellService();
+            }
             appendLog("Stopped · " + stripPrefix(coreRes));
             runOnUiThread(() -> {
                 statusState = 0;
@@ -3283,11 +3419,23 @@ public class MainActivity extends Activity {
                 if (flowCancelRequested) return;
                 setStep(2, 1);
                 String cfgRes = RustCore.buildConfig(effective, LOCAL_MIXED_PORT);
-                if (!cfgRes.startsWith("OK:")) {
+                if (cfgRes.startsWith("DIRECT:")) {
+                    JSONObject d = new JSONObject(cfgRes.substring(7));
+                    if (!startDirectVpn(
+                        useMethod,
+                        d.getString("host"),
+                        d.getInt("port"),
+                        d.optString("user", ""),
+                        d.optString("pass", ""),
+                        d.optBoolean("bypassPrivate", false),
+                        true
+                    )) return;
+                } else if (cfgRes.startsWith("OK:")) {
+                    if (!startSingboxAndVpn(useMethod, cfgRes.substring(3))) return;
+                } else {
                     failStep(2, stripPrefix(cfgRes));
                     return;
                 }
-                if (!startSingboxAndVpn(useMethod, cfgRes.substring(3))) return;
                 setStep(2, 2);
 
                 if (flowCancelRequested) return;
@@ -3372,13 +3520,28 @@ public class MainActivity extends Activity {
                 return;
             }
             String cfgRes = RustCore.buildLocalVpnConfig(LOCAL_MIXED_PORT, 8080);
-            if (!cfgRes.startsWith("OK:")) {
+            if (cfgRes.startsWith("DIRECT:")) {
+                JSONObject d = new JSONObject(cfgRes.substring(7));
+                if (!startDirectVpn(
+                    useMethod,
+                    d.getString("host"),
+                    d.getInt("port"),
+                    d.optString("user", ""),
+                    d.optString("pass", ""),
+                    d.optBoolean("bypassPrivate", true),
+                    false
+                )) {
+                    LocalServerManager.stopLocalServer(useMethod);
+                    return;
+                }
+            } else if (cfgRes.startsWith("OK:")) {
+                if (!startSingboxAndVpn(useMethod, cfgRes.substring(3))) {
+                    LocalServerManager.stopLocalServer(useMethod);
+                    return;
+                }
+            } else {
                 LocalServerManager.stopLocalServer(useMethod);
                 failStep(2, stripPrefix(cfgRes));
-                return;
-            }
-            if (!startSingboxAndVpn(useMethod, cfgRes.substring(3))) {
-                LocalServerManager.stopLocalServer(useMethod);
                 return;
             }
             setStep(2, 2);
@@ -3437,6 +3600,63 @@ public class MainActivity extends Activity {
             appendLog("Owner UID verified: " + appUid);
             runOnUiThread(() -> ownerStatus = "UID " + appUid);
         }
+        return true;
+    }
+
+    private boolean startDirectVpn(
+        int useMethod,
+        String host,
+        int port,
+        String user,
+        String pass,
+        boolean bypassPrivate,
+        boolean releaseShizuku
+    ) {
+        appendLog("$ sonoro-epoll-socks -> " + host + ":" + port + (bypassPrivate ? " (local bypass)" : " (direct)"));
+        if (useMethod == 0 || PrivilegedHelper.isShellServiceBound()) {
+            execPriv(useMethod, "settings put global http_proxy ':0'");
+        }
+        if (PrivilegedHelper.wasCoreStarted()) {
+            PrivilegedHelper.stopCore(this, useMethod == 0);
+        }
+        Intent vpn = new Intent(MainActivity.this, SonoroVpnService.class)
+            .setAction(SonoroVpnService.ACTION_START)
+            .putExtra(SonoroVpnService.EXTRA_DIRECT_HOST, host)
+            .putExtra(SonoroVpnService.EXTRA_DIRECT_PORT, port)
+            .putExtra(SonoroVpnService.EXTRA_DIRECT_USER, user != null ? user : "")
+            .putExtra(SonoroVpnService.EXTRA_DIRECT_PASS, pass != null ? pass : "")
+            .putExtra(SonoroVpnService.EXTRA_DIRECT_BYPASS_PRIVATE, bypassPrivate);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(vpn);
+        } else {
+            startService(vpn);
+        }
+        boolean vpnUp = false;
+        for (int i = 0; i < 12; i++) {
+            if (SonoroVpnService.isVpnActive()) {
+                vpnUp = true;
+                break;
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (!vpnUp) {
+            try {
+                startService(new Intent(MainActivity.this, SonoroVpnService.class)
+                    .setAction(SonoroVpnService.ACTION_STOP));
+            } catch (Throwable ignored) {
+            }
+            failStep(2, "Direct VPN tunnel failed to start");
+            return false;
+        }
+        if (releaseShizuku && useMethod == 1) {
+            PrivilegedHelper.releaseIdleShellService();
+        }
+        appendLog("$ ip link up tun0 (direct low-RAM epoll tunnel)");
         return true;
     }
 

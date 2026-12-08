@@ -17,6 +17,7 @@ cbc = "0.1"
 cipher = "0.4"
 hex = "0.4"
 jni = "0.21"
+libc = "0.2"
 lzma = { package = "xz2", version = "0.1", features = ["static"] }
 rusqlite = { version = "0.35", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

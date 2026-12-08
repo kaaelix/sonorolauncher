@@ -4,6 +4,7 @@ mod local_gateway;
 mod net;
 mod player_db;
 mod singbox;
+mod socks_relay;
 
 use ini::Change;
 use jni::objects::{JClass, JString};
@@ -11,8 +12,7 @@ use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
 use serde_json::json;
 use singbox::{
-    build_config_json, build_local_vpn_config_json, looks_like_subscription_url, parse_profile,
-    ConfigTarget,
+    build_config_json, looks_like_subscription_url, parse_profile, ConfigTarget,
 };
 use std::path::Path;
 
@@ -126,7 +126,7 @@ pub extern "system" fn Java_id_local_wuwaconnect_RustCore_buildConfig(
         10808
     };
     let res = match parse_profile(&input, PORT) {
-        Ok(mut parsed) => {
+        Ok(parsed) => {
             if parsed.outbounds.len() == 1
                 && parsed.endpoints.is_empty()
                 && parsed.raw_full_config.is_none()
@@ -145,20 +145,22 @@ pub extern "system" fn Java_id_local_wuwaconnect_RustCore_buildConfig(
                 let user = parsed.outbounds[0]
                     .get("username")
                     .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
+                    .unwrap_or("")
+                    .to_string();
                 let pass = parsed.outbounds[0]
                     .get("password")
                     .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
+                    .unwrap_or("")
+                    .to_string();
                 if !host.is_empty() && up_port > 0 {
-                    if let Ok(relay_port) = local_gateway::start_http_relay(host, up_port, user, pass) {
-                        if let Some(obj) = parsed.outbounds[0].as_object_mut() {
-                            obj.insert("server".into(), json!("127.0.0.1"));
-                            obj.insert("server_port".into(), json!(relay_port));
-                            obj.remove("username");
-                            obj.remove("password");
-                        }
-                    }
+                    let direct = json!({
+                        "host": host,
+                        "port": up_port,
+                        "user": user,
+                        "pass": pass,
+                        "bypassPrivate": false
+                    });
+                    return rust_to_jstr(&mut env, &format!("DIRECT:{direct}"));
                 }
             }
             match build_config_json(&parsed, ConfigTarget::Mixed { port }) {
@@ -225,24 +227,22 @@ pub extern "system" fn Java_id_local_wuwaconnect_RustCore_checkTcp(
 pub extern "system" fn Java_id_local_wuwaconnect_RustCore_buildLocalVpnConfig(
     mut env: JNIEnv,
     _cls: JClass,
-    mixed_port: jint,
+    _mixed_port: jint,
     proxy_port: jint,
 ) -> jstring {
-    let mp = if mixed_port > 0 && mixed_port <= 65535 {
-        mixed_port as u16
-    } else {
-        10808
-    };
     let pp = if proxy_port > 0 && proxy_port <= 65535 {
         proxy_port as u16
     } else {
         8080
     };
-    let res = match build_local_vpn_config_json(mp, pp) {
-        Ok(cfg) => format!("OK:{cfg}"),
-        Err(e) => format!("ERR:{e}"),
-    };
-    rust_to_jstr(&mut env, &res)
+    let direct = json!({
+        "host": "127.0.0.1",
+        "port": pp,
+        "user": "",
+        "pass": "",
+        "bypassPrivate": true
+    });
+    rust_to_jstr(&mut env, &format!("DIRECT:{direct}"))
 }
 
 #[no_mangle]
@@ -283,8 +283,36 @@ pub extern "system" fn Java_id_local_wuwaconnect_RustCore_stopHttpProxyRelay(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
-    local_gateway::stop_http_relay();
+    socks_relay::stop_relay();
     rust_to_jstr(&mut env, "OK")
+}
+
+#[no_mangle]
+pub extern "system" fn Java_id_local_wuwaconnect_RustCore_startDirectHttpSocksProxy(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host: JString,
+    port: jint,
+    username: JString,
+    password: JString,
+    bypass_private: jni::sys::jboolean,
+) -> jint {
+    let h = jstr_to_rust(&mut env, host);
+    let u = jstr_to_rust(&mut env, username);
+    let p = jstr_to_rust(&mut env, password);
+    let up_port = port.clamp(1, 65535) as u16;
+    let user_opt = if u.is_empty() { None } else { Some(u.as_str()) };
+    let pass_opt = if p.is_empty() { None } else { Some(p.as_str()) };
+    match socks_relay::start_direct_http_socks_proxy(
+        &h,
+        up_port,
+        user_opt,
+        pass_opt,
+        bypass_private != 0,
+    ) {
+        Ok(lp) => lp as jint,
+        Err(_) => -1,
+    }
 }
 
 #[no_mangle]
@@ -294,7 +322,7 @@ pub extern "system" fn Java_id_local_wuwaconnect_RustCore_startSocksSniRelay(
     singbox_port: jint,
 ) -> jint {
     let sp = singbox_port.clamp(1, 65535) as u16;
-    match local_gateway::start_socks_sni_relay(sp) {
+    match socks_relay::start_socks_sni_relay(sp) {
         Ok(p) => p as jint,
         Err(_) => -1,
     }
@@ -305,7 +333,7 @@ pub extern "system" fn Java_id_local_wuwaconnect_RustCore_stopSocksSniRelay(
     mut env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
-    local_gateway::stop_socks_sni_relay();
+    socks_relay::stop_relay();
     rust_to_jstr(&mut env, "OK")
 }
 

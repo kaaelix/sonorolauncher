@@ -1,6 +1,6 @@
 {
-  "versionCode": 11,
-  "versionName": "0.1.10",
-  "changelog": "Fix installed server version banner not updating after non-Rust server updates (such as assets/state-only bumps), and sync state/ files (except gamesv.db) into /0/sonoro/state.",
-  "url": "https://github.com/kaaelix/sonorolauncher/releases/tag/v0.1.10"
+  "versionCode": 12,
+  "versionName": "0.1.11",
+  "changelog": "Reduce Connect Mode RAM usage with a single-thread epoll SOCKS5 relay, bypass sing-box for plain HTTP proxies and local mode, cap sing-box memory (GOMEMLIMIT=32MiB), tune hev-socks5-tunnel buffers, and release idle Shizuku and background GPU resources.",
+  "url": "https://github.com/kaaelix/sonorolauncher/releases/tag/v0.1.11"
 }

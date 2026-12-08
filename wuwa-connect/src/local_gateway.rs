@@ -824,7 +824,9 @@ fn bridge_tcp_with_prefix(c: TcpStream, host: &str, port: u16, prefix: &[u8]) {
     };
     let _ = remote.set_nodelay(true);
     let _ = c.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = c.set_write_timeout(Some(Duration::from_secs(30)));
     let _ = remote.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = remote.set_write_timeout(Some(Duration::from_secs(30)));
     if !prefix.is_empty() && remote.write_all(prefix).is_err() {
         return;
     }
@@ -834,16 +836,22 @@ fn bridge_tcp_with_prefix(c: TcpStream, host: &str, port: u16, prefix: &[u8]) {
     let (Ok(mut r_r), Ok(mut r_w)) = (remote.try_clone(), remote.try_clone()) else {
         return;
     };
-    let t = thread::spawn(move || {
-        let _ = io::copy(&mut c_r, &mut r_w);
-        let _ = r_w.shutdown(Shutdown::Write);
-    });
+    let t = thread::Builder::new()
+        .name("sonoro-gw-pipe".into())
+        .stack_size(192 * 1024)
+        .spawn(move || {
+            let _ = io::copy(&mut c_r, &mut r_w);
+            let _ = r_w.shutdown(Shutdown::Write);
+        })
+        .ok();
     let _ = io::copy(&mut r_r, &mut c_w);
     let _ = c_w.shutdown(Shutdown::Write);
-    let _ = t.join();
+    if let Some(t) = t {
+        let _ = t.join();
+    }
 }
 
-fn is_ip_host(h: &str) -> bool {
+pub(crate) fn is_ip_host(h: &str) -> bool {
     h.parse::<std::net::IpAddr>().is_ok()
 }
 
@@ -881,34 +889,38 @@ fn handle_proxy_client(cfg: Arc<GatewayConfig>, mut stream: TcpStream) {
             return;
         }
         let _ = stream.flush();
-        let mut peek = [0u8; 4096];
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
-        let n = stream.read(&mut peek).unwrap_or(0);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-        if n > 0 {
-            if let Some(sni) = extract_tls_sni(&peek[..n]) {
-                if sni.contains("aki-config") {
-                    serve_tls_mitm_stream(
-                        &cfg,
-                        PrefixStream::new(peek[..n].to_vec(), stream),
-                        &sni,
-                        &target_host,
-                        true,
-                    );
-                    return;
+        if is_ip_host(&h) {
+            let mut peek = [0u8; 4096];
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
+            let n = stream.read(&mut peek).unwrap_or(0);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+            if n > 0 {
+                if let Some(sni) = extract_tls_sni(&peek[..n]) {
+                    if sni.contains("aki-config") {
+                        serve_tls_mitm_stream(
+                            &cfg,
+                            PrefixStream::new(peek[..n].to_vec(), stream),
+                            &sni,
+                            &target_host,
+                            true,
+                        );
+                        return;
+                    }
+                    if sni.contains("aki-gm-resources-back") {
+                        serve_tls_mitm_stream(
+                            &cfg,
+                            PrefixStream::new(peek[..n].to_vec(), stream),
+                            &sni,
+                            &target_host,
+                            false,
+                        );
+                        return;
+                    }
                 }
-                if sni.contains("aki-gm-resources-back") {
-                    serve_tls_mitm_stream(
-                        &cfg,
-                        PrefixStream::new(peek[..n].to_vec(), stream),
-                        &sni,
-                        &target_host,
-                        false,
-                    );
-                    return;
-                }
+                bridge_tcp_with_prefix(stream, &h, p, &peek[..n]);
+            } else {
+                bridge_tcp_with_prefix(stream, &h, p, &[]);
             }
-            bridge_tcp_with_prefix(stream, &h, p, &peek[..n]);
         } else {
             bridge_tcp_with_prefix(stream, &h, p, &[]);
         }
@@ -991,13 +1003,16 @@ fn run_accept_loop(
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let c = cfg.clone();
-                thread::spawn(move || {
-                    if is_login {
-                        handle_login_client(c, stream);
-                    } else {
-                        handle_proxy_client(c, stream);
-                    }
-                });
+                let _ = thread::Builder::new()
+                    .name(if is_login { "sonoro-gw-login".into() } else { "sonoro-gw-proxy".into() })
+                    .stack_size(192 * 1024)
+                    .spawn(move || {
+                        if is_login {
+                            handle_login_client(c, stream);
+                        } else {
+                            handle_proxy_client(c, stream);
+                        }
+                    });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -1065,236 +1080,19 @@ pub fn start_gateway(
 
     let c1 = cfg.clone();
     let s1 = stop.clone();
-    thread::spawn(move || run_accept_loop(login_listener, s1, c1, true));
+    let _ = thread::Builder::new()
+        .name("sonoro-gw-login-accept".into())
+        .stack_size(192 * 1024)
+        .spawn(move || run_accept_loop(login_listener, s1, c1, true));
 
     let c2 = cfg;
     let s2 = stop;
-    thread::spawn(move || run_accept_loop(proxy_listener, s2, c2, false));
+    let _ = thread::Builder::new()
+        .name("sonoro-gw-proxy-accept".into())
+        .stack_size(192 * 1024)
+        .spawn(move || run_accept_loop(proxy_listener, s2, c2, false));
 
     Ok(())
-}
-
-static RELAY: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
-
-fn relay_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
-    RELAY.get_or_init(|| Mutex::new(None))
-}
-
-pub fn stop_http_relay() {
-    if let Ok(mut g) = relay_slot().lock() {
-        if let Some(st) = g.take() {
-            st.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
-fn handle_sni_http_relay_client(
-    mut stream: TcpStream,
-    up_host: String,
-    up_port: u16,
-    auth_hdr: Option<String>,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_nodelay(true);
-
-    let mut raw = Vec::with_capacity(2048);
-    let mut tmp = [0u8; 4096];
-    let header_end;
-    loop {
-        let Ok(n) = stream.read(&mut tmp) else { return; };
-        if n == 0 {
-            return;
-        }
-        raw.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos;
-            break;
-        }
-        if raw.len() > 65536 {
-            return;
-        }
-    }
-
-    let hdr_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-    let rest = raw[header_end + 4..].to_vec();
-    let mut lines = hdr_str.split("\r\n");
-    let first = lines.next().unwrap_or("");
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-
-    let up_addr = format!("{up_host}:{up_port}");
-    if !method.eq_ignore_ascii_case("CONNECT") {
-        let mut inject = raw[..header_end].to_vec();
-        if let Some(ref auth) = auth_hdr {
-            inject.extend_from_slice(format!("\r\nProxy-Authorization: {auth}").as_bytes());
-        }
-        inject.extend_from_slice(b"\r\n\r\n");
-        inject.extend_from_slice(&rest);
-        bridge_tcp_with_prefix(stream, &up_host, up_port, &inject);
-        return;
-    }
-
-    let (orig_host, orig_port) = if let Some((hp, pp)) = target.rsplit_once(':') {
-        (
-            hp.trim_matches(|c| c == '[' || c == ']').to_string(),
-            pp.parse::<u16>().unwrap_or(443),
-        )
-    } else {
-        (target.clone(), 443)
-    };
-
-    if stream
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .is_err()
-    {
-        return;
-    }
-    let _ = stream.flush();
-
-    let mut client_buf = rest;
-    if client_buf.is_empty() && is_ip_host(&orig_host) {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
-        if let Ok(n) = stream.read(&mut tmp) {
-            if n > 0 {
-                client_buf.extend_from_slice(&tmp[..n]);
-            }
-        }
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    }
-
-    let final_host = if is_ip_host(&orig_host) {
-        extract_tls_sni(&client_buf).unwrap_or(orig_host)
-    } else {
-        orig_host
-    };
-    let authority = if final_host.contains(':') {
-        format!("[{final_host}]:{orig_port}")
-    } else {
-        format!("{final_host}:{orig_port}")
-    };
-
-    let Ok(sa_iter) = up_addr.to_socket_addrs() else { return; };
-    let Some(sa) = sa_iter.into_iter().next() else { return; };
-    let Ok(mut remote) = TcpStream::connect_timeout(&sa, Duration::from_secs(10)) else { return; };
-    let _ = remote.set_nodelay(true);
-    let _ = remote.set_read_timeout(Some(Duration::from_secs(15)));
-
-    let mut creq = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
-    );
-    if let Some(ref auth) = auth_hdr {
-        creq.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-    }
-    creq.push_str("\r\n");
-    if remote.write_all(creq.as_bytes()).is_err() {
-        return;
-    }
-
-    let mut rbuf = Vec::with_capacity(512);
-    let rend;
-    loop {
-        let Ok(n) = remote.read(&mut tmp) else { return; };
-        if n == 0 {
-            return;
-        }
-        rbuf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = rbuf.windows(4).position(|w| w == b"\r\n\r\n") {
-            rend = pos;
-            break;
-        }
-        if rbuf.len() > 8192 {
-            return;
-        }
-    }
-    let status_line = String::from_utf8_lossy(&rbuf[..rend]).lines().next().unwrap_or("").to_string();
-    if !status_line.contains(" 200") {
-        return;
-    }
-    let r_rest = &rbuf[rend + 4..];
-    if !r_rest.is_empty() && stream.write_all(r_rest).is_err() {
-        return;
-    }
-    if !client_buf.is_empty() && remote.write_all(&client_buf).is_err() {
-        return;
-    }
-
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    let _ = remote.set_read_timeout(Some(Duration::from_secs(120)));
-    let (Ok(mut c_r), Ok(mut c_w)) = (stream.try_clone(), stream.try_clone()) else { return; };
-    let (Ok(mut r_r), Ok(mut r_w)) = (remote.try_clone(), remote.try_clone()) else { return; };
-    let t = thread::spawn(move || {
-        let _ = io::copy(&mut c_r, &mut r_w);
-        let _ = r_w.shutdown(Shutdown::Write);
-    });
-    let _ = io::copy(&mut r_r, &mut c_w);
-    let _ = c_w.shutdown(Shutdown::Write);
-    let _ = t.join();
-}
-
-pub fn start_http_relay(
-    up_host: String,
-    up_port: u16,
-    username: Option<String>,
-    password: Option<String>,
-) -> Result<u16, String> {
-    stop_http_relay();
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("Bind HTTP SNI relay failed: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("Relay addr failed: {e}"))?
-        .port();
-    let auth_hdr = match (username, password) {
-        (Some(u), Some(p)) if !u.is_empty() => {
-            Some(format!("Basic {}", STANDARD.encode(format!("{u}:{p}"))))
-        }
-        (Some(u), None) if !u.is_empty() => {
-            Some(format!("Basic {}", STANDARD.encode(format!("{u}:"))))
-        }
-        _ => None,
-    };
-
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let mut g = relay_slot().lock().map_err(|_| "relay lock poisoned".to_string())?;
-        *g = Some(stop.clone());
-    }
-    thread::spawn(move || {
-        let _ = listener.set_nonblocking(true);
-        while !stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let h = up_host.clone();
-                    let a = auth_hdr.clone();
-                    thread::spawn(move || handle_sni_http_relay_client(stream, h, up_port, a));
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(30));
-                }
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(80));
-                }
-            }
-        }
-    });
-    Ok(port)
-}
-
-static SOCKS_RELAY: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
-
-fn socks_relay_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
-    SOCKS_RELAY.get_or_init(|| Mutex::new(None))
-}
-
-pub fn stop_socks_sni_relay() {
-    if let Ok(mut g) = socks_relay_slot().lock() {
-        if let Some(st) = g.take() {
-            st.store(true, Ordering::SeqCst);
-        }
-    }
 }
 
 pub fn extract_http_host(data: &[u8]) -> Option<String> {
@@ -1317,249 +1115,6 @@ pub fn extract_http_host(data: &[u8]) -> Option<String> {
         }
     }
     None
-}
-
-fn pipe_bidi(a: TcpStream, b: TcpStream) {
-    let _ = a.set_read_timeout(None);
-    let _ = a.set_write_timeout(None);
-    let _ = b.set_read_timeout(None);
-    let _ = b.set_write_timeout(None);
-    let (Ok(mut ar), Ok(mut aw)) = (a.try_clone(), a.try_clone()) else { return; };
-    let (Ok(mut br), Ok(mut bw)) = (b.try_clone(), b.try_clone()) else { return; };
-    let t = thread::spawn(move || {
-        let _ = io::copy(&mut ar, &mut bw);
-        let _ = bw.shutdown(Shutdown::Write);
-    });
-    let _ = io::copy(&mut br, &mut aw);
-    let _ = aw.shutdown(Shutdown::Write);
-    let _ = t.join();
-}
-
-fn read_socks5_reply(remote: &mut TcpStream) -> io::Result<bool> {
-    let mut hdr = [0u8; 4];
-    remote.read_exact(&mut hdr)?;
-    if hdr[0] != 0x05 || hdr[1] != 0x00 {
-        return Ok(false);
-    }
-    match hdr[3] {
-        0x01 => {
-            let mut rest = [0u8; 6];
-            remote.read_exact(&mut rest)?;
-        }
-        0x03 => {
-            let mut l = [0u8; 1];
-            remote.read_exact(&mut l)?;
-            let mut rest = vec![0u8; l[0] as usize + 2];
-            remote.read_exact(&mut rest)?;
-        }
-        0x04 => {
-            let mut rest = [0u8; 18];
-            remote.read_exact(&mut rest)?;
-        }
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-fn handle_socks_sni_client(mut stream: TcpStream, singbox_port: u16) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_nodelay(true);
-
-    let mut g = [0u8; 2];
-    if stream.read_exact(&mut g).is_err() || g[0] != 0x05 {
-        return;
-    }
-    let mut methods = vec![0u8; g[1] as usize];
-    if stream.read_exact(&mut methods).is_err() {
-        return;
-    }
-    if stream.write_all(&[0x05, 0x00]).is_err() {
-        return;
-    }
-
-    let mut req_hdr = [0u8; 4];
-    if stream.read_exact(&mut req_hdr).is_err() || req_hdr[0] != 0x05 {
-        return;
-    }
-    let cmd = req_hdr[1];
-    let atyp = req_hdr[3];
-    let mut orig_req = Vec::with_capacity(64);
-    orig_req.extend_from_slice(&req_hdr);
-
-    let dst_port: u16;
-    match atyp {
-        0x01 => {
-            let mut addr_port = [0u8; 6];
-            if stream.read_exact(&mut addr_port).is_err() {
-                return;
-            }
-            orig_req.extend_from_slice(&addr_port);
-            dst_port = u16::from_be_bytes([addr_port[4], addr_port[5]]);
-        }
-        0x03 => {
-            let mut l = [0u8; 1];
-            if stream.read_exact(&mut l).is_err() {
-                return;
-            }
-            orig_req.push(l[0]);
-            let mut buf = vec![0u8; l[0] as usize + 2];
-            if stream.read_exact(&mut buf).is_err() {
-                return;
-            }
-            orig_req.extend_from_slice(&buf);
-            dst_port = u16::from_be_bytes([buf[buf.len() - 2], buf[buf.len() - 1]]);
-        }
-        0x04 => {
-            let mut addr_port = [0u8; 18];
-            if stream.read_exact(&mut addr_port).is_err() {
-                return;
-            }
-            orig_req.extend_from_slice(&addr_port);
-            dst_port = u16::from_be_bytes([addr_port[16], addr_port[17]]);
-        }
-        _ => return,
-    }
-
-    let up_addr = format!("127.0.0.1:{singbox_port}");
-    let should_sniff = cmd == 0x01 && (atyp == 0x01 || atyp == 0x04) && (dst_port == 443 || dst_port == 80);
-
-    if !should_sniff {
-        let Ok(mut remote) = TcpStream::connect(&up_addr) else { return; };
-        let _ = remote.set_nodelay(true);
-        if remote.write_all(&[0x05, 0x01, 0x00]).is_err() {
-            return;
-        }
-        let mut r = [0u8; 2];
-        if remote.read_exact(&mut r).is_err() || r[0] != 0x05 || r[1] != 0x00 {
-            return;
-        }
-        if remote.write_all(&orig_req).is_err() {
-            return;
-        }
-        let mut rep = Vec::with_capacity(32);
-        let mut rhdr = [0u8; 4];
-        if remote.read_exact(&mut rhdr).is_err() {
-            return;
-        }
-        rep.extend_from_slice(&rhdr);
-        match rhdr[3] {
-            0x01 => {
-                let mut rest = [0u8; 6];
-                if remote.read_exact(&mut rest).is_err() { return; }
-                rep.extend_from_slice(&rest);
-            }
-            0x03 => {
-                let mut l = [0u8; 1];
-                if remote.read_exact(&mut l).is_err() { return; }
-                rep.push(l[0]);
-                let mut rest = vec![0u8; l[0] as usize + 2];
-                if remote.read_exact(&mut rest).is_err() { return; }
-                rep.extend_from_slice(&rest);
-            }
-            0x04 => {
-                let mut rest = [0u8; 18];
-                if remote.read_exact(&mut rest).is_err() { return; }
-                rep.extend_from_slice(&rest);
-            }
-            _ => return,
-        }
-        if stream.write_all(&rep).is_err() {
-            return;
-        }
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-        let _ = remote.set_read_timeout(Some(Duration::from_secs(120)));
-        pipe_bidi(stream, remote);
-        return;
-    }
-
-    // Ack CONNECT locally first so the app transmits TLS ClientHello / HTTP Host
-    if stream
-        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
-        .is_err()
-    {
-        return;
-    }
-    let mut peek = [0u8; 4096];
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
-    let n = stream.read(&mut peek).unwrap_or(0);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-
-    let domain = if n > 0 {
-        if dst_port == 443 {
-            extract_tls_sni(&peek[..n])
-        } else {
-            extract_http_host(&peek[..n])
-        }
-    } else {
-        None
-    };
-
-    let mut fwd_req = orig_req;
-    if let Some(d) = domain {
-        let db = d.as_bytes();
-        if !db.is_empty() && db.len() <= 255 {
-            fwd_req.clear();
-            fwd_req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, db.len() as u8]);
-            fwd_req.extend_from_slice(db);
-            fwd_req.extend_from_slice(&dst_port.to_be_bytes());
-        }
-    }
-
-    let Ok(mut remote) = TcpStream::connect(&up_addr) else { return; };
-    let _ = remote.set_nodelay(true);
-    let _ = remote.set_read_timeout(Some(Duration::from_secs(15)));
-    if remote.write_all(&[0x05, 0x01, 0x00]).is_err() {
-        return;
-    }
-    let mut r = [0u8; 2];
-    if remote.read_exact(&mut r).is_err() || r[0] != 0x05 || r[1] != 0x00 {
-        return;
-    }
-    if remote.write_all(&fwd_req).is_err() {
-        return;
-    }
-    if !matches!(read_socks5_reply(&mut remote), Ok(true)) {
-        return;
-    }
-    if n > 0 && remote.write_all(&peek[..n]).is_err() {
-        return;
-    }
-    let _ = remote.set_read_timeout(Some(Duration::from_secs(120)));
-    pipe_bidi(stream, remote);
-}
-
-pub fn start_socks_sni_relay(singbox_port: u16) -> Result<u16, String> {
-    stop_socks_sni_relay();
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("Bind SOCKS SNI relay failed: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("SOCKS relay addr failed: {e}"))?
-        .port();
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let mut g = socks_relay_slot().lock().map_err(|_| "socks relay lock poisoned".to_string())?;
-        *g = Some(stop.clone());
-    }
-    thread::spawn(move || {
-        let _ = listener.set_nonblocking(true);
-        while !stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    thread::spawn(move || handle_socks_sni_client(stream, singbox_port));
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(80));
-                }
-            }
-        }
-    });
-    Ok(port)
 }
 
 #[cfg(test)]
@@ -1616,6 +1171,9 @@ mod tests {
 
     #[test]
     fn socks_sni_relay_rewrites_ip_to_domain() {
+        let _guard = crate::socks_relay::RELAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mock_up = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let up_port = mock_up.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -1644,7 +1202,7 @@ mod tests {
             s.write_all(b"SERVER_OK").unwrap();
         });
 
-        let relay_port = start_socks_sni_relay(up_port).unwrap();
+        let relay_port = crate::socks_relay::start_socks_sni_relay(up_port).unwrap();
         let mut c = TcpStream::connect(("127.0.0.1", relay_port)).unwrap();
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut m = [0u8; 2];
@@ -1686,6 +1244,6 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), "aki-config-global.kurogame.net:443");
         drop(c);
         srv.join().unwrap();
-        stop_socks_sni_relay();
+        crate::socks_relay::stop_relay();
     }
 }

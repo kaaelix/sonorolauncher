@@ -17,6 +17,9 @@ public final class RustCore {
     );
     public static native String stopLocalGateway();
     public static native String stopHttpProxyRelay();
+    public static native int startDirectHttpSocksProxy(
+        String host, int port, String username, String password, boolean bypassPrivate
+    );
     public static native int startSocksSniRelay(int singboxPort);
     public static native String stopSocksSniRelay();
 

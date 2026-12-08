@@ -888,8 +888,8 @@ fn parse_hysteria_v1(raw: &str, tag: &str) -> Result<ParsedProfile, String> {
     ob.insert("server".into(), json!(host));
     ob.insert("server_port".into(), json!(port));
 
-    let up = q.get("upmbps").and_then(|v| v.parse::<u64>().ok()).unwrap_or(100);
-    let down = q.get("downmbps").and_then(|v| v.parse::<u64>().ok()).unwrap_or(100);
+    let up = q.get("upmbps").and_then(|v| v.parse::<u64>().ok()).unwrap_or(30);
+    let down = q.get("downmbps").and_then(|v| v.parse::<u64>().ok()).unwrap_or(50);
     ob.insert("up_mbps".into(), json!(up));
     ob.insert("down_mbps".into(), json!(down));
 
@@ -1166,7 +1166,7 @@ pub fn build_config_json(parsed: &ParsedProfile, target: ConfigTarget<'_>) -> Re
     }));
 
     let mut root = Map::new();
-    root.insert("log".into(), json!({ "level": "info", "timestamp": true }));
+    root.insert("log".into(), json!({ "level": "warn", "timestamp": false }));
     root.insert(
         "dns".into(),
         json!({
@@ -1186,7 +1186,7 @@ pub fn build_config_json(parsed: &ParsedProfile, target: ConfigTarget<'_>) -> Re
             "route".into(),
             json!({
                 "rules": [
-                    { "action": "sniff" },
+                    { "port": 53, "action": "sniff", "sniffer": ["dns"], "timeout": "150ms" },
                     { "protocol": "dns", "action": "hijack-dns" },
                     { "network": "udp", "outbound": "direct" },
                     { "network": "tcp", "outbound": final_tag }
@@ -1201,7 +1201,7 @@ pub fn build_config_json(parsed: &ParsedProfile, target: ConfigTarget<'_>) -> Re
             "route".into(),
             json!({
                 "rules": [
-                    { "action": "sniff" },
+                    { "port": 53, "action": "sniff", "sniffer": ["dns"], "timeout": "150ms" },
                     { "protocol": "dns", "action": "hijack-dns" }
                 ],
                 "final": final_tag,
@@ -1214,9 +1214,10 @@ pub fn build_config_json(parsed: &ParsedProfile, target: ConfigTarget<'_>) -> Re
     serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())
 }
 
+#[allow(dead_code)]
 pub fn build_local_vpn_config_json(mixed_port: u16, local_http_port: u16) -> Result<String, String> {
     let cfg = json!({
-        "log": { "level": "info", "timestamp": true },
+        "log": { "level": "warn", "timestamp": false },
         "dns": {
             "servers": [
                 { "tag": "direct-dns", "type": "udp", "server": "8.8.8.8" }
@@ -1245,7 +1246,7 @@ pub fn build_local_vpn_config_json(mixed_port: u16, local_http_port: u16) -> Res
         ],
         "route": {
             "rules": [
-                { "action": "sniff" },
+                { "port": 53, "action": "sniff", "sniffer": ["dns"], "timeout": "150ms" },
                 { "protocol": "dns", "action": "hijack-dns" },
                 { "ip_is_private": true, "outbound": "direct" },
                 { "network": "tcp", "outbound": "local-gw" }

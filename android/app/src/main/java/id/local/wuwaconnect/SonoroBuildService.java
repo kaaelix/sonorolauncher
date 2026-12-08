@@ -89,7 +89,9 @@ public class SonoroBuildService extends Service {
             final int method = p.getInt("priv_method", 1);
             new Thread(() -> {
                 LocalServerManager.requestCancel(method);
-                PrivilegedHelper.stopCore(this, method == 0);
+                if (PrivilegedHelper.wasCoreStarted()) {
+                    PrivilegedHelper.stopCore(this, method == 0);
+                }
                 LocalServerManager.stopLocalServer(method);
                 if (SonoroVpnService.isVpnActive()) {
                     try {
@@ -119,7 +121,9 @@ public class SonoroBuildService extends Service {
         final int method = p.getInt("priv_method", 1);
         Thread killer = new Thread(() -> {
             LocalServerManager.requestCancel(method);
-            PrivilegedHelper.stopCore(this, method == 0);
+            if (PrivilegedHelper.wasCoreStarted()) {
+                PrivilegedHelper.stopCore(this, method == 0);
+            }
             LocalServerManager.stopLocalServer(method);
         }, "sonoro-task-removed");
         killer.start();

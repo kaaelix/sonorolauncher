@@ -74,6 +74,19 @@ public final class TopBlur extends View {
         invalidate();
     }
 
+    public void releaseGpuResources() {
+        if (node != null) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                node.setRenderEffect(null);
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                node.discardDisplayList();
+            }
+        }
+        effectW = -1;
+        effectH = -1;
+    }
+
     @Override
     protected void onSizeChanged(int w, int h, int ow, int oh) {
 

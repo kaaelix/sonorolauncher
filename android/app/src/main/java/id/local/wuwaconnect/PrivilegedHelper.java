@@ -55,6 +55,9 @@ public final class PrivilegedHelper {
 
     private static Context appContext;
     private static volatile IShellService shellService;
+    private static volatile boolean coreStarted = false;
+    private static Shizuku.UserServiceArgs boundArgs;
+    private static ServiceConnection boundConn;
     private static volatile String servedProfileJson = "";
     private static volatile int profileServerPort = 0;
     private static final Set<Process> activeProcs = Collections.synchronizedSet(new HashSet<>());
@@ -82,6 +85,8 @@ public final class PrivilegedHelper {
             Shizuku.addBinderDeadListener(() -> {
                 synchronized (SERVICE_LOCK) {
                     shellService = null;
+                    boundArgs = null;
+                    boundConn = null;
                 }
             });
         }
@@ -353,6 +358,39 @@ public final class PrivilegedHelper {
         return out;
     }
 
+    public static boolean wasCoreStarted() {
+        return coreStarted;
+    }
+
+    public static boolean isShellServiceBound() {
+        IShellService svc = shellService;
+        return svc != null && svc.asBinder().pingBinder();
+    }
+
+    public static void releaseIdleShellService() {
+        if (coreStarted || LocalServerManager.wasLocalServerStarted()) {
+            return;
+        }
+        final Shizuku.UserServiceArgs args;
+        final ServiceConnection conn;
+        synchronized (SERVICE_LOCK) {
+            if (coreStarted || LocalServerManager.wasLocalServerStarted()) {
+                return;
+            }
+            args = boundArgs;
+            conn = boundConn;
+            shellService = null;
+            boundArgs = null;
+            boundConn = null;
+        }
+        if (args != null && conn != null) {
+            try {
+                Shizuku.unbindUserService(args, conn, true);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     public static String startCore(Context ctx, String configJson, boolean useRoot) {
         synchronized (CORE_LOCK) {
             try {
@@ -370,6 +408,7 @@ public final class PrivilegedHelper {
                 String tmpCfg = TMP_DIR + "/config.json";
                 String tmpLog = TMP_DIR + "/singbox.log";
                 String tmpPid = TMP_DIR + "/singbox.pid";
+                long expectedLen = stagedBin.length();
 
                 if (!useRoot) {
                     if (!Shizuku.pingBinder()) {
@@ -379,11 +418,18 @@ public final class PrivilegedHelper {
                         return "ERR:Shizuku permission denied";
                     }
                     IShellService svc = getOrBindShellService();
-                    try (ParcelFileDescriptor pfdBin = ParcelFileDescriptor.open(stagedBin, ParcelFileDescriptor.MODE_READ_ONLY);
-                         ParcelFileDescriptor pfdCfg = ParcelFileDescriptor.open(stagedCfg, ParcelFileDescriptor.MODE_READ_ONLY)) {
-                        if (!svc.writeFile(tmpBin, pfdBin)) {
-                            return "ERR:Failed installing sing-box via Shizuku";
+                    String[] szRes = execShizuku(
+                        "[ -x '" + tmpBin + "' ] && [ \"$(stat -c '%s' '" + tmpBin + "' 2>/dev/null || wc -c < '" + tmpBin + "' 2>/dev/null)\" = '" + expectedLen + "' ] && echo SAME || echo DIFF"
+                    );
+                    boolean sameBin = szRes[1] != null && szRes[1].contains("SAME");
+                    if (!sameBin) {
+                        try (ParcelFileDescriptor pfdBin = ParcelFileDescriptor.open(stagedBin, ParcelFileDescriptor.MODE_READ_ONLY)) {
+                            if (!svc.writeFile(tmpBin, pfdBin)) {
+                                return "ERR:Failed installing sing-box via Shizuku";
+                            }
                         }
+                    }
+                    try (ParcelFileDescriptor pfdCfg = ParcelFileDescriptor.open(stagedCfg, ParcelFileDescriptor.MODE_READ_ONLY)) {
                         if (!svc.writeFile(tmpCfg, pfdCfg)) {
                             return "ERR:Failed writing config.json via Shizuku";
                         }
@@ -391,12 +437,13 @@ public final class PrivilegedHelper {
                 }
 
                 String installPart = useRoot
-                    ? "mkdir -p '" + TMP_DIR + "' && cp '" + stagedBin.getAbsolutePath() + "' '" + tmpBin + "' && cp '" + stagedCfg.getAbsolutePath() + "' '" + tmpCfg + "' && "
+                    ? "mkdir -p '" + TMP_DIR + "' && ([ -x '" + tmpBin + "' ] && [ \"$(stat -c '%s' '" + tmpBin + "' 2>/dev/null || wc -c < '" + tmpBin + "' 2>/dev/null)\" = '" + expectedLen + "' ] || cp '" + stagedBin.getAbsolutePath() + "' '" + tmpBin + "') && cp '" + stagedCfg.getAbsolutePath() + "' '" + tmpCfg + "' && "
                     : "mkdir -p '" + TMP_DIR + "' && ";
 
                 String launchScript =
                     installPart
                     + "chmod 755 '" + tmpBin + "' && "
+                    + "export GOGC=25 GOMEMLIMIT=32MiB GOMAXPROCS=2 GODEBUG=madvdontneed=1 && "
                     + "if ! '" + tmpBin + "' check -c '" + tmpCfg + "' 2>'" + tmpLog + "'; then cat '" + tmpLog + "'; exit 1; fi\n"
                     + "if [ -f '" + tmpPid + "' ]; then kill $(cat '" + tmpPid + "') 2>/dev/null || true; fi\n"
                     + "for p in $(pidof sing-box 2>/dev/null); do kill \"$p\" 2>/dev/null || true; done\n"
@@ -413,17 +460,21 @@ public final class PrivilegedHelper {
 
                 String[] res = useRoot ? execRoot(launchScript) : execShizuku(launchScript);
                 if (parseCode(res[0]) == 0 && res[1].contains("PID=")) {
+                    coreStarted = true;
                     return "OK:sing-box running\n" + res[1].trim();
                 }
+                coreStarted = false;
                 String err = res[2].trim().isEmpty() ? res[1].trim() : res[2].trim();
                 return "ERR:sing-box failed: " + trimText(err, 280);
             } catch (Throwable t) {
+                coreStarted = false;
                 return "ERR:" + (t.getMessage() != null ? t.getMessage() : t.toString());
             }
         }
     }
 
     public static String stopCore(Context ctx, boolean useRoot) {
+        coreStarted = false;
         try {
             RustCore.stopHttpProxyRelay();
         } catch (Throwable ignored) {
@@ -707,6 +758,8 @@ public final class PrivilegedHelper {
                 public void onServiceDisconnected(ComponentName name) {
                     synchronized (SERVICE_LOCK) {
                         shellService = null;
+                        boundArgs = null;
+                        boundConn = null;
                     }
                 }
             };
@@ -724,6 +777,8 @@ public final class PrivilegedHelper {
                 throw new IllegalStateException("Timed out binding Shizuku UserService");
             }
             shellService = bound[0];
+            boundArgs = args;
+            boundConn = conn;
             return shellService;
         }
     }

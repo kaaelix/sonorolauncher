@@ -45,20 +45,23 @@ public class SonoroUpdateJobService extends JobService {
         if (ctx == null) return;
         if (onlyWhenOutsideApp && MainActivity.isAppForeground()) return;
 
-        SharedPreferences prefs = ctx.getSharedPreferences("wuwaconnect_prefs", MODE_PRIVATE);
-        int method = prefs.getInt("method", 1);
+        SharedPreferences prefs = ctx.getSharedPreferences("sonoro_prefs", MODE_PRIVATE);
+        int method = prefs.getInt("priv_method", 1);
+        int serverMode = prefs.getInt("server_mode", 0);
 
-        // Check remote server version
-        String[] vers = LocalServerManager.probeServerVersions(method);
-        String ghSrvVer = vers[0];
-        String localVer = !vers[3].isEmpty() ? vers[3] : vers[2];
-        if (!ghSrvVer.isEmpty() && !localVer.isEmpty() && !ghSrvVer.equals(localVer)) {
-            String prevNotified = prefs.getString(KEY_NOTIFIED_SRV, "");
-            if (!ghSrvVer.equals(prevNotified) && (!onlyWhenOutsideApp || !MainActivity.isAppForeground())) {
-                prefs.edit().putString(KEY_NOTIFIED_SRV, ghSrvVer).apply();
-                postUpdateNotif(ctx, 103,
-                    "SonoroServer Update v" + ghSrvVer,
-                    "New server build available on GitHub (installed " + localVer + ").");
+        if (serverMode == 1) {
+            // Check remote server version
+            String[] vers = LocalServerManager.probeServerVersions(method);
+            String ghSrvVer = vers[0];
+            String localVer = !vers[3].isEmpty() ? vers[3] : vers[2];
+            if (!ghSrvVer.isEmpty() && !localVer.isEmpty() && !ghSrvVer.equals(localVer)) {
+                String prevNotified = prefs.getString(KEY_NOTIFIED_SRV, "");
+                if (!ghSrvVer.equals(prevNotified) && (!onlyWhenOutsideApp || !MainActivity.isAppForeground())) {
+                    prefs.edit().putString(KEY_NOTIFIED_SRV, ghSrvVer).apply();
+                    postUpdateNotif(ctx, 103,
+                        "SonoroServer Update v" + ghSrvVer,
+                        "New server build available on GitHub (installed " + localVer + ").");
+                }
             }
         }
 

@@ -43,7 +43,12 @@ public final class LocalServerManager {
         "https://raw.githubusercontent.com/kaaelix/sonorolauncher/main/app.json";
 
     private static volatile boolean cancelled = false;
+    private static volatile boolean localServerStarted = false;
     private static volatile HttpURLConnection activeDownloadConn = null;
+
+    public static boolean wasLocalServerStarted() {
+        return localServerStarted;
+    }
     private static volatile String lastDownloadErr = "";
     private static volatile Thread runtimeTailThread = null;
     private static final java.util.concurrent.atomic.AtomicBoolean runtimeTailStop = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -1355,9 +1360,11 @@ public final class LocalServerManager {
             + "for pid in $(pidof \"$p\" 2>/dev/null); do echo -500 > /proc/$pid/oom_score_adj 2>/dev/null || true; done; done\n";
         String[] res = execPriv(method, spawn);
         if (!"0".equals(res[0].trim())) {
+            localServerStarted = false;
             RustCore.stopLocalGateway();
             return "ERR:" + (res[2].trim().isEmpty() ? "Spawn failed" : res[2].trim());
         }
+        localServerStarted = true;
 
         // Wait up to 15s for gamesv GM HTTP health
         for (int i = 0; i < 30; i++) {
@@ -1379,6 +1386,7 @@ public final class LocalServerManager {
     }
 
     public static void stopLocalServer(int method) {
+        localServerStarted = false;
         stopRuntimeLogTailer();
         RustCore.stopLocalGateway();
         execPrivTimeout(method, KILL_SERVERS_SH, 10);

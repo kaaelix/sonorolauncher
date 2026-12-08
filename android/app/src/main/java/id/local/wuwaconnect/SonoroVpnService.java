@@ -18,6 +18,11 @@ public class SonoroVpnService extends VpnService {
     public static final String ACTION_STOP = "id.local.wuwaconnect.VPN_STOP";
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_PKG = "pkg";
+    public static final String EXTRA_DIRECT_HOST = "direct_host";
+    public static final String EXTRA_DIRECT_PORT = "direct_port";
+    public static final String EXTRA_DIRECT_USER = "direct_user";
+    public static final String EXTRA_DIRECT_PASS = "direct_pass";
+    public static final String EXTRA_DIRECT_BYPASS_PRIVATE = "direct_bypass_private";
 
     private static volatile boolean libLoaded = false;
     private static volatile SonoroVpnService instance;
@@ -60,9 +65,24 @@ public class SonoroVpnService extends VpnService {
         }
         intentionalStop = false;
         promoteForeground();
-        int port = intent != null ? intent.getIntExtra(EXTRA_PORT, 10808) : 10808;
-        String pkg = intent != null ? intent.getStringExtra(EXTRA_PKG) : "";
-        startVpn(port, pkg);
+        String directHost = intent != null ? intent.getStringExtra(EXTRA_DIRECT_HOST) : null;
+        if (directHost != null && !directHost.trim().isEmpty()) {
+            int directPort = intent.getIntExtra(EXTRA_DIRECT_PORT, 8080);
+            String directUser = intent.getStringExtra(EXTRA_DIRECT_USER);
+            String directPass = intent.getStringExtra(EXTRA_DIRECT_PASS);
+            boolean bypassPrivate = intent.getBooleanExtra(EXTRA_DIRECT_BYPASS_PRIVATE, false);
+            startVpnInternal(
+                0,
+                directHost.trim(),
+                directPort,
+                directUser != null ? directUser : "",
+                directPass != null ? directPass : "",
+                bypassPrivate
+            );
+        } else {
+            int port = intent != null ? intent.getIntExtra(EXTRA_PORT, 10808) : 10808;
+            startVpnInternal(port, null, 0, "", "", false);
+        }
         return START_NOT_STICKY;
     }
 
@@ -71,20 +91,24 @@ public class SonoroVpnService extends VpnService {
         intentionalStop = true;
         stopVpn();
         final android.content.Context ctx = getApplicationContext();
-        Thread killer = new Thread(() -> {
+        final boolean needCore = PrivilegedHelper.wasCoreStarted();
+        final boolean needLocal = LocalServerManager.wasLocalServerStarted();
+        if (needCore || needLocal) {
+            Thread killer = new Thread(() -> {
+                try {
+                    int m = ctx.getSharedPreferences("sonoro_prefs", MODE_PRIVATE).getInt("priv_method", 1);
+                    if (needLocal) LocalServerManager.requestCancel(m);
+                    if (needCore) PrivilegedHelper.stopCore(ctx, m == 0);
+                    if (needLocal) LocalServerManager.stopLocalServer(m);
+                } catch (Throwable ignored) {
+                }
+            }, "sonoro-vpn-task-removed");
+            killer.start();
             try {
-                int m = ctx.getSharedPreferences("sonoro_prefs", MODE_PRIVATE).getInt("priv_method", 1);
-                LocalServerManager.requestCancel(m);
-                PrivilegedHelper.stopCore(ctx, m == 0);
-                LocalServerManager.stopLocalServer(m);
-            } catch (Throwable ignored) {
+                killer.join(2000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
             }
-        }, "sonoro-vpn-task-removed");
-        killer.start();
-        try {
-            killer.join(2000);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
         }
         SonoroBuildService.stop(ctx);
         stopForeground(true);
@@ -110,12 +134,17 @@ public class SonoroVpnService extends VpnService {
     }
 
     private void cleanupOrphanedBackends() {
+        final boolean needCore = PrivilegedHelper.wasCoreStarted();
+        final boolean needLocal = LocalServerManager.wasLocalServerStarted();
+        if (!needCore && !needLocal) {
+            return;
+        }
         final android.content.Context ctx = getApplicationContext();
         new Thread(() -> {
             try {
                 int m = ctx.getSharedPreferences("sonoro_prefs", MODE_PRIVATE).getInt("priv_method", 1);
-                PrivilegedHelper.stopCore(ctx, m == 0);
-                LocalServerManager.stopLocalServer(m);
+                if (needCore) PrivilegedHelper.stopCore(ctx, m == 0);
+                if (needLocal) LocalServerManager.stopLocalServer(m);
             } catch (Throwable ignored) {
             }
         }, "sonoro-vpn-revoke-cleanup").start();
@@ -164,7 +193,14 @@ public class SonoroVpnService extends VpnService {
         }
     }
 
-    private synchronized void startVpn(int socksPort, String targetPkg) {
+    private synchronized void startVpnInternal(
+        int socksPort,
+        String directHost,
+        int directPort,
+        String directUser,
+        String directPass,
+        boolean bypassPrivate
+    ) {
         stopVpn();
         if (!libLoaded) return;
 
@@ -172,7 +208,7 @@ public class SonoroVpnService extends VpnService {
             acquireLocks();
             VpnService.Builder b = new VpnService.Builder();
             b.setSession("Sonoro");
-            b.setMtu(8500);
+            b.setMtu(1500);
             b.addAddress("198.18.0.1", 30);
             b.addRoute("0.0.0.0", 0);
             b.addAddress("fc00::1", 126);
@@ -198,17 +234,27 @@ public class SonoroVpnService extends VpnService {
                 return;
             }
 
-            int relayPort = socksPort;
+            int relayPort = -1;
             try {
-                int rp = RustCore.startSocksSniRelay(socksPort);
-                if (rp > 0) relayPort = rp;
+                if (directHost != null && !directHost.isEmpty()) {
+                    relayPort = RustCore.startDirectHttpSocksProxy(
+                        directHost, directPort, directUser, directPass, bypassPrivate
+                    );
+                } else {
+                    relayPort = RustCore.startSocksSniRelay(socksPort);
+                }
             } catch (Throwable ignored) {
+            }
+            if (relayPort <= 0) {
+                closeTunFd();
+                releaseLocks();
+                return;
             }
 
             File cfgFile = new File(getFilesDir(), "tproxy.yml");
             String yml = "tunnel:\n"
                 + "  name: tun0\n"
-                + "  mtu: 8500\n"
+                + "  mtu: 1500\n"
                 + "  ipv4: 198.18.0.1\n"
                 + "  ipv6: 'fc00::1'\n"
                 + "socks5:\n"
@@ -216,7 +262,15 @@ public class SonoroVpnService extends VpnService {
                 + "  address: 127.0.0.1\n"
                 + "  udp: 'udp'\n"
                 + "misc:\n"
-                + "  task-stack-size: 81920\n";
+                + "  task-stack-size: 28672\n"
+                + "  tcp-buffer-size: 8192\n"
+                + "  udp-recv-buffer-size: 65536\n"
+                + "  udp-copy-buffer-nums: 4\n"
+                + "  max-session-count: 256\n"
+                + "  connect-timeout: 8000\n"
+                + "  tcp-read-write-timeout: 120000\n"
+                + "  udp-read-write-timeout: 30000\n"
+                + "  log-level: error\n";
             try (FileOutputStream fos = new FileOutputStream(cfgFile)) {
                 fos.write(yml.getBytes(StandardCharsets.UTF_8));
             }
@@ -225,10 +279,18 @@ public class SonoroVpnService extends VpnService {
             if (TProxyStartService(cfgFile.getAbsolutePath(), tunPfd.getFd())) {
                 instance = this;
             } else {
+                try {
+                    RustCore.stopSocksSniRelay();
+                } catch (Throwable ignored) {
+                }
                 closeTunFd();
                 releaseLocks();
             }
         } catch (Throwable t) {
+            try {
+                RustCore.stopSocksSniRelay();
+            } catch (Throwable ignored) {
+            }
             closeTunFd();
             releaseLocks();
         }

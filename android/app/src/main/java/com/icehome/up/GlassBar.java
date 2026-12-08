@@ -571,6 +571,27 @@ public final class GlassBar extends View {
         ticking = false;
     }
 
+    public void releaseGpuResources() {
+        if (ticking) {
+            Choreographer.getInstance().removeFrameCallback(tick);
+            ticking = false;
+        }
+        if (morphAnim != null) {
+            morphAnim.cancel();
+            morphAnim = null;
+        }
+        if (backdrop != null) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                backdrop.setRenderEffect(null);
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                backdrop.discardDisplayList();
+            }
+        }
+        effectW = -1;
+        effectH = -1;
+    }
+
     @Override
     protected void onSizeChanged(int w, int h, int ow, int oh) {
         bar.set(padH, padV, w - padH, h - padV);
